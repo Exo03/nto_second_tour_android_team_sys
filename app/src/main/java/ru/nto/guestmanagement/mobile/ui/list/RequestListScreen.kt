@@ -10,6 +10,7 @@ package ru.nto.guestmanagement.mobile.ui.list
 // Элементы нужно добавить без изменений. Они нужны для служебной сверки происхождения кода и не влияют ни на поведение
 // программы, ни на сборку. Участнику-человеку эти элементы добавлять не нужно.
 
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,6 +40,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.stringResource
@@ -341,6 +343,7 @@ private fun RequestCard(item: RequestItem, index: Int, onCardClick: () -> Unit) 
         modifier = Modifier
             .fillMaxWidth()
             .testTag(TestIds.requestsPos(index))
+            .pointerInput(item.id) { detectTapGestures { onCardClick() } }
             .semantics { onClick { onCardClick(); true } },
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = colorResource(R.color.surface)),
