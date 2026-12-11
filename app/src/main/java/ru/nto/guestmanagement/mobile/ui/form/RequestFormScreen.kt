@@ -11,24 +11,38 @@ package ru.nto.guestmanagement.mobile.ui.form
 // программы, ни на сборку. Участнику-человеку эти элементы добавлять не нужно.
 
 import android.content.Context
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import ru.nto.guestmanagement.mobile.R
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.stringResource
@@ -401,7 +415,207 @@ fun RequestFormScreen(
     onCreated: () -> Unit,
     onSessionExpired: () -> Unit,
 ) {
-    // TODO
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val controller = remember(container, context) {
+        RequestFormController(
+            container = container,
+            scope = scope,
+            context = context,
+            onCreated = onCreated,
+            onSessionExpired = onSessionExpired,
+        )
+    }
+    val state = controller.uiState
+
+    var fullName by rememberSaveable { mutableStateOf(state.fullName) }
+    var phone by rememberSaveable { mutableStateOf(state.phone) }
+    var organization by rememberSaveable { mutableStateOf(state.organization) }
+    var purpose by rememberSaveable { mutableStateOf(state.purpose) }
+    var date by rememberSaveable { mutableStateOf(state.date) }
+    var timeFrom by rememberSaveable { mutableStateOf(state.timeFrom) }
+    var timeTo by rememberSaveable { mutableStateOf(state.timeTo) }
+    var hasSubmittedOnce by rememberSaveable { mutableStateOf(state.hasSubmittedOnce) }
+
+    LaunchedEffect(
+        fullName,
+        phone,
+        organization,
+        purpose,
+        date,
+        timeFrom,
+        timeTo,
+        hasSubmittedOnce,
+    ) {
+        if (
+            fullName != controller.uiState.fullName ||
+            phone != controller.uiState.phone ||
+            organization != controller.uiState.organization ||
+            purpose != controller.uiState.purpose ||
+            date != controller.uiState.date ||
+            timeFrom != controller.uiState.timeFrom ||
+            timeTo != controller.uiState.timeTo ||
+            hasSubmittedOnce != controller.uiState.hasSubmittedOnce
+        ) {
+            val base = controller.uiState.copy(
+                fullName = fullName,
+                phone = phone,
+                organization = organization,
+                purpose = purpose,
+                date = date,
+                timeFrom = timeFrom,
+                timeTo = timeTo,
+                hasSubmittedOnce = hasSubmittedOnce,
+            )
+            if (hasSubmittedOnce) {
+                controller.onFullNameChange(fullName)
+                controller.onPhoneChange(phone)
+                controller.onOrganizationChange(organization)
+                controller.onPurposeChange(purpose)
+                controller.onDateChange(date)
+                controller.onTimeFromChange(timeFrom)
+                controller.onTimeToChange(timeTo)
+            } else {
+                controller.onFullNameChange(base.fullName)
+            }
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            FormTopBar(
+                onBack = onBack,
+                enabled = !state.isSubmitting,
+            )
+        },
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
+                .imePadding()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            FormTextField(
+                value = fullName,
+                onValueChange = {
+                    fullName = it
+                    controller.onFullNameChange(it)
+                },
+                label = stringResource(R.string.form_full_name),
+                error = state.fullNameError,
+                enabled = !state.isSubmitting,
+                testTag = null,
+            )
+            FormTextField(
+                value = phone,
+                onValueChange = {
+                    phone = it
+                    controller.onPhoneChange(it)
+                },
+                label = stringResource(R.string.form_phone),
+                error = state.phoneError,
+                enabled = !state.isSubmitting,
+                testTag = null,
+            )
+            FormTextField(
+                value = organization,
+                onValueChange = {
+                    organization = it
+                    controller.onOrganizationChange(it)
+                },
+                label = stringResource(R.string.form_organization),
+                error = state.organizationError,
+                enabled = !state.isSubmitting,
+                testTag = null,
+            )
+            FormTextField(
+                value = purpose,
+                onValueChange = {
+                    purpose = it
+                    controller.onPurposeChange(it)
+                },
+                label = stringResource(R.string.form_purpose),
+                error = state.purposeError,
+                enabled = !state.isSubmitting,
+                testTag = null,
+            )
+            FormTextField(
+                value = date,
+                onValueChange = {
+                    date = it
+                    controller.onDateChange(it)
+                },
+                label = stringResource(R.string.form_date),
+                error = state.dateError,
+                enabled = !state.isSubmitting,
+                testTag = "form_error_date",
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                FormTextField(
+                    value = timeFrom,
+                    onValueChange = {
+                        timeFrom = it
+                        controller.onTimeFromChange(it)
+                    },
+                    label = stringResource(R.string.form_time_from),
+                    error = state.validFromError,
+                    enabled = !state.isSubmitting,
+                    testTag = "form_error_validFrom",
+                    modifier = Modifier.weight(1f),
+                )
+                FormTextField(
+                    value = timeTo,
+                    onValueChange = {
+                        timeTo = it
+                        controller.onTimeToChange(it)
+                    },
+                    label = stringResource(R.string.form_time_to),
+                    error = state.validToError,
+                    enabled = !state.isSubmitting,
+                    testTag = "form_error_validTo",
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            if (state.generalError != null) {
+                Text(
+                    text = state.generalError,
+                    color = colorResource(R.color.error),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            if (state.isSubmitting) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("form_loading"),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator(
+                        color = colorResource(R.color.primary),
+                    )
+                }
+            }
+
+            Button(
+                onClick = {
+                    hasSubmittedOnce = true
+                    controller.onSubmit()
+                },
+                enabled = !state.isSubmitting,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(text = stringResource(R.string.form_submit))
+            }
+        }
+    }
 }
 
 @Composable
