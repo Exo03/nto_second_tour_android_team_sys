@@ -48,6 +48,8 @@ import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -56,6 +58,8 @@ import ru.nto.guestmanagement.mobile.data.CreateRequestBody
 import ru.nto.guestmanagement.mobile.data.RequestsApi
 import ru.nto.guestmanagement.mobile.data.toApi
 import ru.nto.guestmanagement.mobile.di.AppContainer
+import ru.nto.guestmanagement.mobile.ui.TestIds
+import ru.nto.guestmanagement.mobile.ui.common.containerViewModel
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
@@ -78,6 +82,7 @@ data class RequestFormUiState(
     val timeTo: String = "",
     val isSubmitting: Boolean = false,
     val hasSubmittedOnce: Boolean = false,
+    val serverErrors: Map<String, String> = emptyMap(),
     val fullNameError: String? = null,
     val phoneError: String? = null,
     val organizationError: String? = null,
@@ -88,277 +93,159 @@ data class RequestFormUiState(
     val generalError: String? = null,
 )
 
-private val strictDateFormatter: DateTimeFormatter =
-    DateTimeFormatter.ofPattern("dd.MM.uuuu", Locale.ROOT)
-        .withResolverStyle(ResolverStyle.STRICT)
-
-private val strictTimeFormatter: DateTimeFormatter =
-    DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
-        .withResolverStyle(ResolverStyle.STRICT)
-
-private val phoneRegex = Regex("^\\+7\\d{10}$")
-
-private class RequestFormController(
+class RequestFormViewModel(
     private val container: AppContainer,
-    private val scope: CoroutineScope,
     private val context: Context,
     private val onCreated: () -> Unit,
     private val onSessionExpired: () -> Unit,
-) {
+) : ViewModel() {
     private val api = RequestsApi(container.httpClient)
 
     var uiState by mutableStateOf(RequestFormUiState())
         private set
 
-    private var submitJob: Job? = null
+    private val dateFmt: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("dd.MM.uuuu", Locale.ROOT).withResolverStyle(ResolverStyle.STRICT)
+    private val timeFmt: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT).withResolverStyle(ResolverStyle.STRICT)
+    private val phoneRegex = Regex("^\\+7\\d{10}$")
 
-    private data class ValidatedPayload(
+    private data class ClientCheck(
         val body: CreateRequestBody,
         val hasErrors: Boolean,
-        val fullNameError: String?,
-        val phoneError: String?,
-        val organizationError: String?,
-        val purposeError: String?,
-        val dateError: String?,
-        val validFromError: String?,
-        val validToError: String?,
+        val fullName: String?,
+        val phone: String?,
+        val organization: String?,
+        val purpose: String?,
+        val date: String?,
+        val validFrom: String?,
+        val validTo: String?,
     )
 
-    private fun validate(
-        state: RequestFormUiState,
-        serverFromError: String?,
-        serverToError: String?,
-    ): ValidatedPayload {
-        val trimmedName = state.fullName.trim()
-        val nameErr = if (trimmedName.length !in 5..150) {
-            context.getString(R.string.form_error_full_name)
-        } else {
-            null
-        }
+    private fun check(state: RequestFormUiState): ClientCheck {
+        val name = state.fullName.trim()
+        val nameErr = if (name.length !in 5..150) context.getString(R.string.form_error_full_name) else null
 
-        val trimmedPhone = state.phone.trim()
-        val phoneErr = if (!phoneRegex.matches(trimmedPhone)) {
-            context.getString(R.string.form_error_phone)
-        } else {
-            null
-        }
+        val phone = state.phone.trim()
+        val phoneErr = if (!phoneRegex.matches(phone)) context.getString(R.string.form_error_phone) else null
 
-        val trimmedOrg = state.organization.trim()
-        val orgErr = if (trimmedOrg.length > 150) {
-            context.getString(R.string.form_error_organization)
-        } else {
-            null
-        }
+        val org = state.organization.trim()
+        val orgErr = if (org.length > 150) context.getString(R.string.form_error_organization) else null
 
-        val trimmedPurpose = state.purpose.trim()
-        val purposeErr = if (trimmedPurpose.length !in 5..200) {
-            context.getString(R.string.form_error_purpose)
-        } else {
-            null
-        }
+        val purpose = state.purpose.trim()
+        val purposeErr = if (purpose.length !in 5..200) context.getString(R.string.form_error_purpose) else null
 
-        val parsedDate: LocalDate? = try {
-            LocalDate.parse(state.date.trim(), strictDateFormatter)
-        } catch (_: Exception) {
-            null
-        }
-        val dateErr = if (parsedDate == null) {
-            context.getString(R.string.form_error_date)
-        } else {
-            null
-        }
+        val parsedDate = try { LocalDate.parse(state.date.trim(), dateFmt) } catch (_: Exception) { null }
+        val dateErr = if (parsedDate == null) context.getString(R.string.form_error_date) else null
 
-        val parsedFrom: LocalTime? = try {
-            LocalTime.parse(state.timeFrom.trim(), strictTimeFormatter)
-        } catch (_: Exception) {
-            null
-        }
-
-        val parsedTo: LocalTime? = try {
-            LocalTime.parse(state.timeTo.trim(), strictTimeFormatter)
-        } catch (_: Exception) {
-            null
-        }
+        val parsedFrom = try { LocalTime.parse(state.timeFrom.trim(), timeFmt) } catch (_: Exception) { null }
+        val parsedTo = try { LocalTime.parse(state.timeTo.trim(), timeFmt) } catch (_: Exception) { null }
 
         val now = container.timeProvider.now()
-        var fromDateTime: LocalDateTime? = null
-        val clientFromErr = when {
+        var fromDt: LocalDateTime? = null
+        val fromErr = when {
             parsedFrom == null -> context.getString(R.string.form_error_time_from_format)
             parsedDate != null -> {
                 val candidate = LocalDateTime.of(parsedDate, parsedFrom)
                 if (candidate.isBefore(now)) {
                     context.getString(R.string.form_error_time_from_past)
                 } else {
-                    fromDateTime = candidate
+                    fromDt = candidate
                     null
                 }
             }
             else -> null
         }
 
-        var toDateTime: LocalDateTime? = null
-        val clientToErr = when {
+        var toDt: LocalDateTime? = null
+        val toErr = when {
             parsedTo == null -> context.getString(R.string.form_error_time_to_format)
             parsedDate != null && parsedFrom != null -> {
-                val candidateTo = LocalDateTime.of(parsedDate, parsedTo)
-                val baseFrom = fromDateTime ?: LocalDateTime.of(parsedDate, parsedFrom)
-                if (!candidateTo.isAfter(baseFrom)) {
+                val candidate = LocalDateTime.of(parsedDate, parsedTo)
+                val base = fromDt ?: LocalDateTime.of(parsedDate, parsedFrom)
+                if (!candidate.isAfter(base)) {
                     context.getString(R.string.form_error_time_to_order)
                 } else {
-                    toDateTime = candidateTo
+                    toDt = candidate
                     null
                 }
             }
             else -> null
         }
 
-        val finalFromErr = clientFromErr ?: serverFromError
-        val finalToErr = clientToErr ?: serverToError
-
-        val hasErrors = listOfNotNull(
-            nameErr,
-            phoneErr,
-            orgErr,
-            purposeErr,
-            dateErr,
-            clientFromErr,
-            clientToErr,
-        ).isNotEmpty()
-
+        val hasErrors = listOfNotNull(nameErr, phoneErr, orgErr, purposeErr, dateErr, fromErr, toErr).isNotEmpty()
         val body = CreateRequestBody(
-            fullName = trimmedName,
-            phone = trimmedPhone,
-            organization = trimmedOrg.ifEmpty { null },
-            purpose = trimmedPurpose,
-            validFrom = fromDateTime?.toApi(),
-            validTo = toDateTime?.toApi(),
+            fullName = name,
+            phone = phone,
+            organization = org.ifEmpty { null },
+            purpose = purpose,
+            validFrom = fromDt?.toApi(),
+            validTo = toDt?.toApi(),
         )
+        return ClientCheck(body, hasErrors, nameErr, phoneErr, orgErr, purposeErr, dateErr, fromErr, toErr)
+    }
 
-        return ValidatedPayload(
-            body = body,
-            hasErrors = hasErrors,
-            fullNameError = nameErr,
-            phoneError = phoneErr,
-            organizationError = orgErr,
-            purposeError = purposeErr,
-            dateError = dateErr,
-            validFromError = finalFromErr,
-            validToError = finalToErr,
+    private fun shown(clientError: String?, serverKey: String): String? =
+        if (uiState.hasSubmittedOnce) clientError ?: uiState.serverErrors[serverKey]
+        else uiState.serverErrors[serverKey]
+
+    private fun recompute() {
+        val c = check(uiState)
+        uiState = uiState.copy(
+            fullNameError = shown(c.fullName, "fullName"),
+            phoneError = shown(c.phone, "phone"),
+            organizationError = shown(c.organization, "organization"),
+            purposeError = shown(c.purpose, "purpose"),
+            dateError = shown(c.date, "date"),
+            validFromError = shown(c.validFrom, "validFrom"),
+            validToError = shown(c.validTo, "validTo"),
         )
     }
 
-    private fun applyValidationIfNeeded(
-        nextState: RequestFormUiState,
-        serverFromError: String?,
-        serverToError: String?,
-    ) {
-        if (!nextState.hasSubmittedOnce) {
-            uiState = nextState.copy(
-                fullNameError = null,
-                phoneError = null,
-                organizationError = null,
-                purposeError = null,
-                dateError = null,
-                validFromError = serverFromError,
-                validToError = serverToError,
-            )
-            return
-        }
-        val checked = validate(nextState, serverFromError, serverToError)
-        uiState = nextState.copy(
-            fullNameError = checked.fullNameError,
-            phoneError = checked.phoneError,
-            organizationError = checked.organizationError,
-            purposeError = checked.purposeError,
-            dateError = checked.dateError,
-            validFromError = checked.validFromError,
-            validToError = checked.validToError,
-        )
+    fun onFullNameChange(v: String) {
+        uiState = uiState.copy(fullName = v, generalError = null, serverErrors = uiState.serverErrors - "fullName")
+        recompute()
     }
 
-    fun onFullNameChange(value: String) {
-        applyValidationIfNeeded(
-            nextState = uiState.copy(fullName = value, generalError = null),
-            serverFromError = uiState.validFromError,
-            serverToError = uiState.validToError,
-        )
+    fun onPhoneChange(v: String) {
+        uiState = uiState.copy(phone = v, generalError = null, serverErrors = uiState.serverErrors - "phone")
+        recompute()
     }
 
-    fun onPhoneChange(value: String) {
-        applyValidationIfNeeded(
-            nextState = uiState.copy(phone = value, generalError = null),
-            serverFromError = uiState.validFromError,
-            serverToError = uiState.validToError,
-        )
+    fun onOrganizationChange(v: String) {
+        uiState = uiState.copy(organization = v, generalError = null, serverErrors = uiState.serverErrors - "organization")
+        recompute()
     }
 
-    fun onOrganizationChange(value: String) {
-        applyValidationIfNeeded(
-            nextState = uiState.copy(organization = value, generalError = null),
-            serverFromError = uiState.validFromError,
-            serverToError = uiState.validToError,
-        )
+    fun onPurposeChange(v: String) {
+        uiState = uiState.copy(purpose = v, generalError = null, serverErrors = uiState.serverErrors - "purpose")
+        recompute()
     }
 
-    fun onPurposeChange(value: String) {
-        applyValidationIfNeeded(
-            nextState = uiState.copy(purpose = value, generalError = null),
-            serverFromError = uiState.validFromError,
-            serverToError = uiState.validToError,
-        )
+    fun onDateChange(v: String) {
+        uiState = uiState.copy(date = v, generalError = null)
+        recompute()
     }
 
-    fun onDateChange(value: String) {
-        applyValidationIfNeeded(
-            nextState = uiState.copy(date = value, generalError = null),
-            serverFromError = uiState.validFromError,
-            serverToError = uiState.validToError,
-        )
+    fun onTimeFromChange(v: String) {
+        uiState = uiState.copy(timeFrom = v, generalError = null, serverErrors = uiState.serverErrors - "validFrom")
+        recompute()
     }
 
-    fun onTimeFromChange(value: String) {
-        applyValidationIfNeeded(
-            nextState = uiState.copy(timeFrom = value, generalError = null),
-            serverFromError = null,
-            serverToError = uiState.validToError,
-        )
-    }
-
-    fun onTimeToChange(value: String) {
-        applyValidationIfNeeded(
-            nextState = uiState.copy(timeTo = value, generalError = null),
-            serverFromError = uiState.validFromError,
-            serverToError = null,
-        )
+    fun onTimeToChange(v: String) {
+        uiState = uiState.copy(timeTo = v, generalError = null, serverErrors = uiState.serverErrors - "validTo")
+        recompute()
     }
 
     fun onSubmit() {
         if (uiState.isSubmitting) return
+        uiState = uiState.copy(hasSubmittedOnce = true, serverErrors = emptyMap(), generalError = null)
+        val c = check(uiState)
+        recompute()
+        if (c.hasErrors) return
 
-        val checked = validate(
-            state = uiState,
-            serverFromError = null,
-            serverToError = null,
-        )
-
-        val markedState = uiState.copy(
-            hasSubmittedOnce = true,
-            generalError = null,
-            fullNameError = checked.fullNameError,
-            phoneError = checked.phoneError,
-            organizationError = checked.organizationError,
-            purposeError = checked.purposeError,
-            dateError = checked.dateError,
-            validFromError = checked.validFromError,
-            validToError = checked.validToError,
-        )
-        uiState = markedState
-
-        if (checked.hasErrors) return
-
-        uiState = uiState.copy(isSubmitting = true, generalError = null)
-        submitJob?.cancel()
-        submitJob = scope.launch {
+        uiState = uiState.copy(isSubmitting = true)
+        viewModelScope.launch {
             val code = container.session.current()
             if (code.isNullOrBlank()) {
                 container.session.clear()
@@ -366,48 +253,31 @@ private class RequestFormController(
                 onSessionExpired()
                 return@launch
             }
-
-            when (val result = api.create(code, checked.body)) {
+            when (val result = api.create(code, c.body)) {
                 is ApiResult.Success -> {
                     uiState = uiState.copy(isSubmitting = false)
                     onCreated()
                 }
-                is ApiResult.Unauthorized -> {
+                ApiResult.Unauthorized -> {
                     container.session.clear()
                     uiState = uiState.copy(isSubmitting = false)
                     onSessionExpired()
                 }
                 is ApiResult.FieldErrors -> {
-                    uiState = uiState.copy(
-                        isSubmitting = false,
-                        validFromError = result.errors["validFrom"] ?: uiState.validFromError,
-                        validToError = result.errors["validTo"] ?: uiState.validToError,
-                    )
+                    uiState = uiState.copy(isSubmitting = false, serverErrors = result.errors)
+                    recompute()
                 }
-                is ApiResult.Conflict -> {
-                    uiState = uiState.copy(
-                        isSubmitting = false,
-                        generalError = context.getString(R.string.form_error_duplicate),
-                    )
-                }
-                is ApiResult.Network -> {
-                    uiState = uiState.copy(
-                        isSubmitting = false,
-                        generalError = context.getString(R.string.form_error_network),
-                    )
-                }
-                is ApiResult.Failure,
-                is ApiResult.NotFound,
-                    -> {
-                    uiState = uiState.copy(
-                        isSubmitting = false,
-                        generalError = context.getString(R.string.form_error_other),
-                    )
-                }
+                is ApiResult.Conflict ->
+                    uiState = uiState.copy(isSubmitting = false, generalError = context.getString(R.string.form_error_duplicate))
+                ApiResult.Network ->
+                    uiState = uiState.copy(isSubmitting = false, generalError = context.getString(R.string.form_error_network))
+                else ->
+                    uiState = uiState.copy(isSubmitting = false, generalError = context.getString(R.string.form_error_other))
             }
         }
     }
 }
+
 @Composable
 fun RequestFormScreen(
     container: AppContainer,
@@ -416,78 +286,12 @@ fun RequestFormScreen(
     onSessionExpired: () -> Unit,
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val controller = remember(container, context) {
-        RequestFormController(
-            container = container,
-            scope = scope,
-            context = context,
-            onCreated = onCreated,
-            onSessionExpired = onSessionExpired,
-        )
-    }
-    val state = controller.uiState
-
-    var fullName by rememberSaveable { mutableStateOf(state.fullName) }
-    var phone by rememberSaveable { mutableStateOf(state.phone) }
-    var organization by rememberSaveable { mutableStateOf(state.organization) }
-    var purpose by rememberSaveable { mutableStateOf(state.purpose) }
-    var date by rememberSaveable { mutableStateOf(state.date) }
-    var timeFrom by rememberSaveable { mutableStateOf(state.timeFrom) }
-    var timeTo by rememberSaveable { mutableStateOf(state.timeTo) }
-    var hasSubmittedOnce by rememberSaveable { mutableStateOf(state.hasSubmittedOnce) }
-
-    LaunchedEffect(
-        fullName,
-        phone,
-        organization,
-        purpose,
-        date,
-        timeFrom,
-        timeTo,
-        hasSubmittedOnce,
-    ) {
-        if (
-            fullName != controller.uiState.fullName ||
-            phone != controller.uiState.phone ||
-            organization != controller.uiState.organization ||
-            purpose != controller.uiState.purpose ||
-            date != controller.uiState.date ||
-            timeFrom != controller.uiState.timeFrom ||
-            timeTo != controller.uiState.timeTo ||
-            hasSubmittedOnce != controller.uiState.hasSubmittedOnce
-        ) {
-            val base = controller.uiState.copy(
-                fullName = fullName,
-                phone = phone,
-                organization = organization,
-                purpose = purpose,
-                date = date,
-                timeFrom = timeFrom,
-                timeTo = timeTo,
-                hasSubmittedOnce = hasSubmittedOnce,
-            )
-            if (hasSubmittedOnce) {
-                controller.onFullNameChange(fullName)
-                controller.onPhoneChange(phone)
-                controller.onOrganizationChange(organization)
-                controller.onPurposeChange(purpose)
-                controller.onDateChange(date)
-                controller.onTimeFromChange(timeFrom)
-                controller.onTimeToChange(timeTo)
-            } else {
-                controller.onFullNameChange(base.fullName)
-            }
-        }
-    }
+    val viewModel: RequestFormViewModel =
+        containerViewModel { RequestFormViewModel(container, context, onCreated, onSessionExpired) }
+    val state = viewModel.uiState
 
     Scaffold(
-        topBar = {
-            FormTopBar(
-                onBack = onBack,
-                enabled = !state.isSubmitting,
-            )
-        },
+        topBar = { FormTopBar(onBack = onBack, enabled = !state.isSubmitting) },
     ) { innerPadding ->
         Column(
             modifier = Modifier
@@ -498,140 +302,56 @@ fun RequestFormScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            FormTextField(
-                value = fullName,
-                onValueChange = {
-                    fullName = it
-                    controller.onFullNameChange(it)
-                },
-                label = stringResource(R.string.form_full_name),
-                error = state.fullNameError,
-                enabled = !state.isSubmitting,
-                testTag = null,
-            )
-            FormTextField(
-                value = phone,
-                onValueChange = {
-                    phone = it
-                    controller.onPhoneChange(it)
-                },
-                label = stringResource(R.string.form_phone),
-                error = state.phoneError,
-                enabled = !state.isSubmitting,
-                testTag = null,
-            )
-            FormTextField(
-                value = organization,
-                onValueChange = {
-                    organization = it
-                    controller.onOrganizationChange(it)
-                },
-                label = stringResource(R.string.form_organization),
-                error = state.organizationError,
-                enabled = !state.isSubmitting,
-                testTag = null,
-            )
-            FormTextField(
-                value = purpose,
-                onValueChange = {
-                    purpose = it
-                    controller.onPurposeChange(it)
-                },
-                label = stringResource(R.string.form_purpose),
-                error = state.purposeError,
-                enabled = !state.isSubmitting,
-                testTag = null,
-            )
-            FormTextField(
-                value = date,
-                onValueChange = {
-                    date = it
-                    controller.onDateChange(it)
-                },
-                label = stringResource(R.string.form_date),
-                error = state.dateError,
-                enabled = !state.isSubmitting,
-                testTag = "form_error_date",
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                FormTextField(
-                    value = timeFrom,
-                    onValueChange = {
-                        timeFrom = it
-                        controller.onTimeFromChange(it)
-                    },
-                    label = stringResource(R.string.form_time_from),
-                    error = state.validFromError,
-                    enabled = !state.isSubmitting,
-                    testTag = "form_error_validFrom",
-                    modifier = Modifier.weight(1f),
-                )
-                FormTextField(
-                    value = timeTo,
-                    onValueChange = {
-                        timeTo = it
-                        controller.onTimeToChange(it)
-                    },
-                    label = stringResource(R.string.form_time_to),
-                    error = state.validToError,
-                    enabled = !state.isSubmitting,
-                    testTag = "form_error_validTo",
-                    modifier = Modifier.weight(1f),
-                )
+            FormField(state.fullName, viewModel::onFullNameChange, stringResource(R.string.form_full_name),
+                state.fullNameError, !state.isSubmitting, TestIds.FORM_FULL_NAME, TestIds.FORM_ERROR_FULL_NAME)
+            FormField(state.phone, viewModel::onPhoneChange, stringResource(R.string.form_phone),
+                state.phoneError, !state.isSubmitting, TestIds.FORM_PHONE, TestIds.FORM_ERROR_PHONE)
+            FormField(state.organization, viewModel::onOrganizationChange, stringResource(R.string.form_organization),
+                state.organizationError, !state.isSubmitting, TestIds.FORM_ORGANIZATION, TestIds.FORM_ERROR_ORGANIZATION)
+            FormField(state.purpose, viewModel::onPurposeChange, stringResource(R.string.form_purpose),
+                state.purposeError, !state.isSubmitting, TestIds.FORM_PURPOSE, TestIds.FORM_ERROR_PURPOSE)
+            FormField(state.date, viewModel::onDateChange, stringResource(R.string.form_date),
+                state.dateError, !state.isSubmitting, TestIds.FORM_DATE, TestIds.FORM_ERROR_DATE)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                FormField(state.timeFrom, viewModel::onTimeFromChange, stringResource(R.string.form_time_from),
+                    state.validFromError, !state.isSubmitting, TestIds.FORM_TIME_FROM, TestIds.FORM_ERROR_VALID_FROM,
+                    Modifier.weight(1f))
+                FormField(state.timeTo, viewModel::onTimeToChange, stringResource(R.string.form_time_to),
+                    state.validToError, !state.isSubmitting, TestIds.FORM_TIME_TO, TestIds.FORM_ERROR_VALID_TO,
+                    Modifier.weight(1f))
             }
 
             if (state.generalError != null) {
                 Text(
-                    text = state.generalError,
+                    text = state.generalError!!,
                     color = colorResource(R.color.error),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().testTag(TestIds.FORM_ERROR_COMMON),
                 )
             }
-
             if (state.isSubmitting) {
                 Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("form_loading"),
+                    modifier = Modifier.fillMaxWidth().testTag(TestIds.FORM_LOADING),
                     contentAlignment = Alignment.Center,
                 ) {
-                    CircularProgressIndicator(
-                        color = colorResource(R.color.primary),
-                    )
+                    CircularProgressIndicator(color = colorResource(R.color.primary))
                 }
             }
-
             Button(
-                onClick = {
-                    hasSubmittedOnce = true
-                    controller.onSubmit()
-                },
+                onClick = viewModel::onSubmit,
                 enabled = !state.isSubmitting,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().testTag(TestIds.FORM_SUBMIT),
             ) {
-                Text(text = stringResource(R.string.form_submit))
+                Text(stringResource(R.string.form_submit))
             }
         }
     }
 }
 
 @Composable
-private fun FormTopBar(
-    onBack: () -> Unit,
-    enabled: Boolean,
-) {
-    Surface(
-        tonalElevation = 2.dp,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
+private fun FormTopBar(onBack: () -> Unit, enabled: Boolean) {
+    Surface(tonalElevation = 2.dp, modifier = Modifier.fillMaxWidth()) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+            modifier = Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -640,43 +360,39 @@ private fun FormTopBar(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            TextButton(
-                onClick = onBack,
-                enabled = enabled,
-            ) {
-                Text(text = stringResource(R.string.action_back))
+            TextButton(onClick = onBack, enabled = enabled, modifier = Modifier.testTag(TestIds.FORM_BACK)) {
+                Text(stringResource(R.string.action_back))
             }
         }
     }
 }
 
 @Composable
-private fun FormTextField(
+private fun FormField(
     value: String,
     onValueChange: (String) -> Unit,
     label: String,
     error: String?,
     enabled: Boolean,
-    testTag: String?,
+    fieldTag: String,
+    errorTag: String,
     modifier: Modifier = Modifier,
 ) {
-    Column(modifier = modifier) {
+    Column(modifier) {
         OutlinedTextField(
             value = value,
             onValueChange = onValueChange,
-            label = { Text(text = label) },
+            label = { Text(label) },
             singleLine = true,
             enabled = enabled,
             isError = error != null,
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().testTag(fieldTag),
         )
         if (error != null) {
             Text(
                 text = error,
                 color = colorResource(R.color.error),
-                modifier = Modifier
-                    .padding(top = 4.dp)
-                    .then(if (testTag != null) Modifier.testTag(testTag) else Modifier),
+                modifier = Modifier.padding(top = 4.dp).testTag(errorTag),
             )
         }
     }

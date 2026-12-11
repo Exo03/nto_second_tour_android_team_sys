@@ -18,11 +18,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LocalContentColor
@@ -46,6 +48,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -60,29 +64,28 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import ru.nto.guestmanagement.mobile.R
 import ru.nto.guestmanagement.mobile.data.ApiResult
 import ru.nto.guestmanagement.mobile.data.Profile
 import ru.nto.guestmanagement.mobile.data.RequestsApi
 import ru.nto.guestmanagement.mobile.di.AppContainer
+import ru.nto.guestmanagement.mobile.ui.TestIds
+import ru.nto.guestmanagement.mobile.ui.common.containerViewModel
 
 /**
  * Экран входа. Реализовать: поле кода, кнопку «Войти», запрос `/api/{code}/auth`,
  * сохранение кода в `container.session`, ошибки, сообщение «Сессия завершена» при [sessionExpired].
  * Если код уже сохранён с прошлого запуска — сразу вызвать [onLoggedIn].
  */
-
 data class LoginUiState(
     val code: String = "",
-    val hasInteracted: Boolean = false,
     val isLoading: Boolean = false,
+    val isCheckingSession: Boolean = true,
     val errorMessage: String? = null,
     val sessionExpired: Boolean = false,
 ) {
     val isCodeValid: Boolean
         get() = code.length == 4 && code.all { it.isLetterOrDigit() && it.code in 0..127 }
-
-    val showCodeError: Boolean
-        get() = hasInteracted && !isCodeValid
 
     val isLoginEnabled: Boolean
         get() = isCodeValid && !isLoading
@@ -90,73 +93,50 @@ data class LoginUiState(
 
 class LoginViewModel(
     private val container: AppContainer,
-    initialSessionExpired: Boolean = false,
+    initialSessionExpired: Boolean,
 ) : ViewModel() {
-    private val _uiState = MutableStateFlow(
-        LoginUiState(sessionExpired = initialSessionExpired)
-    )
-    private val requestsApi = RequestsApi(container.httpClient)
+    private val api = RequestsApi(container.httpClient)
+    private val _uiState = MutableStateFlow(LoginUiState(sessionExpired = initialSessionExpired))
     val uiState: StateFlow<LoginUiState> = _uiState.asStateFlow()
 
-    fun onCodeChange(newCode: String) {
-        if(_uiState.value.isLoading) return
-        _uiState.update { current ->
-            current.copy(
-                code = newCode,
-                hasInteracted = true,
-                errorMessage = null,
-            )
+    fun checkSavedSession(onLoggedIn: () -> Unit) {
+        if (!_uiState.value.isCheckingSession) return
+        viewModelScope.launch {
+            val saved = container.session.current()
+            if (!saved.isNullOrEmpty()) {
+                onLoggedIn()
+            } else {
+                _uiState.update { it.copy(isCheckingSession = false) }
+            }
         }
+    }
+
+    fun onCodeChange(value: String) {
+        if (_uiState.value.isLoading) return
+        _uiState.update { it.copy(code = value, errorMessage = null) }
     }
 
     fun onLoginClick(onLoggedIn: () -> Unit) {
         val current = _uiState.value
-        if(!current.isLoginEnabled) return
-
+        if (!current.isLoginEnabled) return
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
-            try {
-                when (val result = requestsApi.auth(current.code)) {
-                    is ApiResult.Success -> {
-                        container.session.save(current.code)
-                        onLoggedIn()
-                    }
-                    ApiResult.Unauthorized -> {
-                        _uiState.update {
-                            it.copy(errorMessage = "Неизвестный код")
-                        }
-                    }
-                    ApiResult.NotFound -> {
-                        _uiState.update {
-                            it.copy(errorMessage = "Ресурс не найден")
-                        }
-                    }
-                    is ApiResult.Conflict -> {
-                        _uiState.update {
-                            it.copy(errorMessage = result.message ?: "Конфликт состояния")
-                        }
-                    }
-                    is ApiResult.FieldErrors -> {
-                        val firstFieldError = result.errors.values.firstOrNull()
-                        _uiState.update {
-                            it.copy(errorMessage = firstFieldError ?: "Некорректные данные")
-                        }
-                    }
-                    is ApiResult.Failure -> {
-                        _uiState.update {
-                            it.copy(errorMessage = result.message ?: "Ошибка сервера")
-                        }
-                    }
-                    ApiResult.Network -> {
-                        _uiState.update {
-                            it.copy(errorMessage = "Нет подключения к сети")
-                        }
-                    }
+            when (val result = api.auth(current.code)) {
+                is ApiResult.Success -> {
+                    container.session.save(current.code)
+                    _uiState.update { it.copy(isLoading = false) }
+                    onLoggedIn()
                 }
-            } finally {
-                _uiState.update { it.copy(isLoading = false) }
+                ApiResult.Unauthorized -> fail("Неверный код")
+                ApiResult.Network -> fail("Нет связи с сервером. Попробуйте ещё раз")
+                is ApiResult.Failure -> fail(result.message ?: "Не удалось войти. Попробуйте ещё раз")
+                else -> fail("Не удалось войти. Попробуйте ещё раз")
             }
         }
+    }
+
+    private fun fail(message: String) {
+        _uiState.update { it.copy(isLoading = false, errorMessage = message) }
     }
 }
 
@@ -165,138 +145,63 @@ fun LoginScreen(
     container: AppContainer,
     sessionExpired: Boolean,
     onLoggedIn: () -> Unit,
-    viewModel: LoginViewModel = viewModel(
-        factory = object : ViewModelProvider.Factory {
-            @Suppress("UNCHECKED_CAST")
-            override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                return LoginViewModel(
-                    container = container,
-                    initialSessionExpired = sessionExpired,
-                ) as T
-            }
-        }
-    )
 ) {
-
+    val viewModel: LoginViewModel = containerViewModel { LoginViewModel(container, sessionExpired) }
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-
     val currentOnLoggedIn by rememberUpdatedState(onLoggedIn)
-    var hasAutoLoggedIn by rememberSaveable { mutableStateOf(false) }
 
-    LaunchedEffect(container){
-        if (hasAutoLoggedIn) return@LaunchedEffect
-        val savedCode = container.session.current()
-        if (!savedCode.isNullOrEmpty()) {
-            hasAutoLoggedIn = true
-            currentOnLoggedIn()
-        }
-    }
+    LaunchedEffect(Unit) { viewModel.checkSavedSession { currentOnLoggedIn() } }
 
-    Scaffold { innerPadding: PaddingValues ->
+    Scaffold { innerPadding ->
         Column(
-            modifier = Modifier
-                .padding(innerPadding)
-                .fillMaxSize(),
+            modifier = Modifier.fillMaxSize().padding(innerPadding).padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
-            if (uiState.sessionExpired) {
-                Text(
-                    text = "Сессия завершена",
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.testTag("auth_session_expired"),
+            if (uiState.isCheckingSession) {
+                CircularProgressIndicator()
+            } else {
+                if (uiState.sessionExpired) {
+                    Text(
+                        text = stringResource(R.string.login_session_expired),
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.testTag(TestIds.AUTH_SESSION_EXPIRED),
+                    )
+                    Spacer(Modifier.height(12.dp))
+                }
+                OutlinedTextField(
+                    value = uiState.code,
+                    onValueChange = viewModel::onCodeChange,
+                    label = { Text(stringResource(R.string.login_code_label)) },
+                    singleLine = true,
+                    enabled = !uiState.isLoading,
+                    isError = uiState.errorMessage != null,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                    modifier = Modifier.fillMaxWidth().testTag(TestIds.AUTH_CODE),
                 )
-                Spacer(modifier = Modifier.size(12.dp))
+                if (uiState.errorMessage != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = uiState.errorMessage!!,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.testTag(TestIds.AUTH_ERROR),
+                    )
+                }
+                Spacer(Modifier.height(24.dp))
+                Button(
+                    onClick = { viewModel.onLoginClick { currentOnLoggedIn() } },
+                    enabled = uiState.isLoginEnabled,
+                    modifier = Modifier.fillMaxWidth().testTag(TestIds.AUTH_SUBMIT),
+                ) {
+                    Text(stringResource(R.string.login_submit))
+                }
+                if (uiState.isLoading) {
+                    Spacer(Modifier.height(16.dp))
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(32.dp).testTag(TestIds.AUTH_LOADING),
+                    )
+                }
             }
-            LoginTextField(
-                code = uiState.code,
-                isError = uiState.showCodeError,
-                enabled = !uiState.isLoading,
-                onCodeChange = viewModel::onCodeChange,
-            )
-
-            if (uiState.errorMessage != null) {
-                Spacer(modifier = Modifier.size(8.dp))
-                Text(
-                    text = uiState.errorMessage!!,
-                    color = MaterialTheme.colorScheme.error,
-                )
-            }
-
-            Spacer(modifier = Modifier.size(35.dp))
-
-            LoginButton(
-                text = "Войти",
-                enabled = uiState.isCodeValid,
-                isLoading = uiState.isLoading,
-                onLoginClick = { viewModel.onLoginClick(onLoggedIn) }
-            )
         }
     }
-}
-
-@Composable
-fun LoginButton(
-    text: String,
-    enabled: Boolean = true,
-    isLoading: Boolean,
-    onLoginClick: () -> Unit,
-) {
-    Button(
-        onClick = onLoginClick,
-        enabled = enabled && !isLoading,
-        shape = RoundedCornerShape(16.dp),
-        modifier = Modifier
-            .width(256.dp)
-            .height(50.dp)
-    ) {
-        if (isLoading) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(24.dp),
-                strokeWidth = 2.5.dp,
-                color = LocalContentColor.current,
-            )
-        } else {
-            Text(
-                text = text,
-                fontSize = 24.sp
-            )
-        }
-    }
-}
-
-@Composable
-fun LoginTextField(
-    code: String,
-    isError: Boolean,
-    onCodeChange: (String) -> Unit,
-    enabled: Boolean,
-) {
-    OutlinedTextField(
-        value = code,
-        onValueChange = onCodeChange,
-        shape = RoundedCornerShape(16.dp),
-        textStyle = MaterialTheme.typography.headlineMedium,
-        placeholder = {
-            Text(
-                text = "Введите код",
-                style = MaterialTheme.typography.headlineMedium,
-                color = Color.Gray,
-            )
-        },
-        singleLine = true,
-        label = {
-            Text(
-                text = if (isError) "Некорректный код" else "Код",
-                style = MaterialTheme.typography.headlineSmall,
-            )
-        },
-        supportingText = {
-            if (isError) {
-                Text("Ровно 4 символа: A–Z, a–z, 0–9, без пробелов")
-            }
-        },
-        enabled = enabled,
-        isError = isError,
-    )
 }

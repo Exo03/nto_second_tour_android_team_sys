@@ -42,10 +42,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -56,6 +59,11 @@ import ru.nto.guestmanagement.mobile.data.RequestStatus
 import ru.nto.guestmanagement.mobile.data.RequestsApi
 import ru.nto.guestmanagement.mobile.data.formatDateTime
 import ru.nto.guestmanagement.mobile.di.AppContainer
+import ru.nto.guestmanagement.mobile.ui.TestIds
+import ru.nto.guestmanagement.mobile.ui.common.StatusLabel
+import ru.nto.guestmanagement.mobile.ui.common.containerViewModel
+import ru.nto.guestmanagement.mobile.ui.refresh.RefreshGate
+import ru.nto.guestmanagement.mobile.ui.refresh.ResumeEffect
 
 /**
  * Детали заявки [requestId]. Реализовать: все поля, комментарий охраны, отмену с подтверждением,
@@ -68,192 +76,116 @@ data class RequestDetailsUiState(
     val isRefreshing: Boolean = false,
     val isCancelling: Boolean = false,
     val showCancelDialog: Boolean = false,
-    val initialErrorMessage: String? = null,
-    val hasConnectionError: Boolean = false,
-    val cancelErrorMessage: String? = null,
+    val initialError: String? = null,
+    val offline: Boolean = false,
+    val cancelError: String? = null,
     val conflictMessage: String? = null,
+    val loaded: Boolean = false,
 )
 
-private class RequestDetailsController(
+class RequestDetailsViewModel(
     private val container: AppContainer,
-    private val scope: CoroutineScope,
     private val context: Context,
     private val requestId: Long,
     private val onSessionExpired: () -> Unit,
-) {
+) : ViewModel() {
     private val api = RequestsApi(container.httpClient)
+    private val gate = RefreshGate()
 
     var uiState by mutableStateOf(RequestDetailsUiState())
         private set
 
-    private var loadJob: Job? = null
-    private var cancelJob: Job? = null
+    fun onResume() = load(keepConflict = false)
 
-    private fun loadDetails(reloadAfterConflict: Boolean = false) {
-        loadJob?.cancel()
-        loadJob = scope.launch {
+    fun onRefresh() = load(keepConflict = false)
+
+    private fun load(keepConflict: Boolean) {
+        gate.launch(viewModelScope) {
             val code = container.session.current()
             if (code.isNullOrBlank()) {
                 container.session.clear()
                 onSessionExpired()
                 return@launch
             }
-
-            val currentDetails = uiState.details
-            if (currentDetails == null) {
-                uiState = uiState.copy(
-                    isInitialLoading = true,
-                    isRefreshing = false,
-                    initialErrorMessage = null,
-                    hasConnectionError = false,
-                )
+            uiState = if (uiState.details != null) {
+                uiState.copy(isRefreshing = true, initialError = null, offline = false)
             } else {
-                uiState = uiState.copy(
-                    isRefreshing = true,
-                    initialErrorMessage = null,
-                    hasConnectionError = false,
-                )
+                uiState.copy(isInitialLoading = true, isRefreshing = false, initialError = null, offline = false)
             }
-
             when (val result = api.get(code, requestId)) {
-                is ApiResult.Unauthorized -> {
+                is ApiResult.Success -> uiState = uiState.copy(
+                    details = result.value,
+                    isInitialLoading = false,
+                    isRefreshing = false,
+                    initialError = null,
+                    offline = false,
+                    loaded = true,
+                    conflictMessage = if (keepConflict) uiState.conflictMessage else null,
+                )
+                ApiResult.Unauthorized -> {
                     container.session.clear()
                     onSessionExpired()
                 }
-                is ApiResult.Success -> {
-                    uiState = uiState.copy(
-                        details = result.value,
+                else -> uiState = if (uiState.details != null) {
+                    uiState.copy(isInitialLoading = false, isRefreshing = false, offline = true)
+                } else {
+                    uiState.copy(
                         isInitialLoading = false,
                         isRefreshing = false,
-                        initialErrorMessage = null,
-                        hasConnectionError = false,
-                        conflictMessage = if (reloadAfterConflict) uiState.conflictMessage else null,
+                        initialError = context.getString(R.string.details_error),
+                        loaded = true,
                     )
-                }
-                is ApiResult.NotFound -> {
-                    uiState = uiState.copy(
-                        isInitialLoading = false,
-                        isRefreshing = false,
-                        initialErrorMessage = context.getString(R.string.details_error),
-                        hasConnectionError = false,
-                    )
-                }
-                is ApiResult.Network -> {
-                    if (uiState.details == null) {
-                        uiState = uiState.copy(
-                            isInitialLoading = false,
-                            isRefreshing = false,
-                            initialErrorMessage = context.getString(R.string.offline),
-                            hasConnectionError = false,
-                        )
-                    } else {
-                        uiState = uiState.copy(
-                            isInitialLoading = false,
-                            isRefreshing = false,
-                            hasConnectionError = true,
-                        )
-                    }
-                }
-                is ApiResult.Failure,
-                is ApiResult.Conflict,
-                is ApiResult.FieldErrors,
-                    -> {
-                    if (uiState.details == null) {
-                        uiState = uiState.copy(
-                            isInitialLoading = false,
-                            isRefreshing = false,
-                            initialErrorMessage = context.getString(R.string.details_error),
-                            hasConnectionError = false,
-                        )
-                    } else {
-                        uiState = uiState.copy(
-                            isInitialLoading = false,
-                            isRefreshing = false,
-                            hasConnectionError = true,
-                        )
-                    }
                 }
             }
         }
     }
 
-    fun onStart() {
-        loadDetails()
-    }
-
-    fun onRefresh() {
-        loadDetails()
-    }
-
-    fun onOpenCancelDialog() {
+    fun openCancelDialog() {
         if (uiState.isCancelling || uiState.details?.status != RequestStatus.PENDING) return
-        uiState = uiState.copy(
-            showCancelDialog = true,
-            cancelErrorMessage = null,
-        )
+        uiState = uiState.copy(showCancelDialog = true, cancelError = null)
     }
 
-    fun onDismissCancelDialog() {
-        if (uiState.isCancelling) return
-        uiState = uiState.copy(showCancelDialog = false)
+    fun dismissCancelDialog() {
+        if (!uiState.isCancelling) uiState = uiState.copy(showCancelDialog = false)
     }
 
-    fun onConfirmCancel() {
+    fun confirmCancel() {
         if (uiState.isCancelling) return
-        cancelJob?.cancel()
-        cancelJob = scope.launch {
+        viewModelScope.launch {
             val code = container.session.current()
             if (code.isNullOrBlank()) {
                 container.session.clear()
                 onSessionExpired()
                 return@launch
             }
-
-            uiState = uiState.copy(
-                isCancelling = true,
-                cancelErrorMessage = null,
-            )
-
+            uiState = uiState.copy(isCancelling = true, cancelError = null)
             when (val result = api.cancel(code, requestId)) {
-                is ApiResult.Unauthorized -> {
+                is ApiResult.Success -> uiState = uiState.copy(
+                    details = result.value,
+                    isCancelling = false,
+                    showCancelDialog = false,
+                    cancelError = null,
+                    conflictMessage = null,
+                    offline = false,
+                )
+                ApiResult.Unauthorized -> {
                     container.session.clear()
                     uiState = uiState.copy(isCancelling = false, showCancelDialog = false)
                     onSessionExpired()
-                }
-                is ApiResult.Success -> {
-                    uiState = uiState.copy(
-                        details = result.value,
-                        isCancelling = false,
-                        showCancelDialog = false,
-                        cancelErrorMessage = null,
-                        conflictMessage = null,
-                        hasConnectionError = false,
-                    )
                 }
                 is ApiResult.Conflict -> {
                     uiState = uiState.copy(
                         isCancelling = false,
                         showCancelDialog = false,
-                        cancelErrorMessage = null,
+                        cancelError = null,
                         conflictMessage = context.getString(R.string.details_cancel_conflict),
                     )
-                    loadDetails(reloadAfterConflict = true)
+                    load(keepConflict = true)
                 }
-                is ApiResult.Network -> {
-                    uiState = uiState.copy(
-                        isCancelling = false,
-                        cancelErrorMessage = context.getString(R.string.details_cancel_network),
-                    )
-                }
-                is ApiResult.Failure,
-                is ApiResult.NotFound,
-                is ApiResult.FieldErrors,
-                    -> {
-                    uiState = uiState.copy(
-                        isCancelling = false,
-                        cancelErrorMessage = context.getString(R.string.details_cancel_other),
-                    )
-                }
+                ApiResult.Network ->
+                    uiState = uiState.copy(isCancelling = false, cancelError = context.getString(R.string.details_cancel_network))
+                else ->
+                    uiState = uiState.copy(isCancelling = false, cancelError = context.getString(R.string.details_cancel_other))
             }
         }
     }
@@ -267,115 +199,78 @@ fun RequestDetailsScreen(
     onSessionExpired: () -> Unit,
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val controller = remember(container, context, requestId) {
-        RequestDetailsController(
-            container = container,
-            scope = scope,
-            context = context,
-            requestId = requestId,
-            onSessionExpired = onSessionExpired,
-        )
-    }
-    val state = controller.uiState
+    val viewModel: RequestDetailsViewModel =
+        containerViewModel { RequestDetailsViewModel(container, context, requestId, onSessionExpired) }
+    val state = viewModel.uiState
 
-    LaunchedEffect(controller) {
-        controller.onStart()
-    }
-
+    ResumeEffect { viewModel.onResume() }
     BackHandler(onBack = onBack)
 
     if (state.showCancelDialog) {
         AlertDialog(
-            onDismissRequest = { controller.onDismissCancelDialog() },
-            title = { Text(text = stringResource(R.string.details_cancel_title)) },
+            onDismissRequest = viewModel::dismissCancelDialog,
+            title = { Text(stringResource(R.string.details_cancel_title)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(text = stringResource(R.string.details_cancel_text))
-                    if (state.cancelErrorMessage != null) {
+                    Text(stringResource(R.string.details_cancel_text))
+                    if (state.cancelError != null) {
                         Text(
-                            text = state.cancelErrorMessage,
+                            text = state.cancelError!!,
                             color = colorResource(R.color.error),
+                            modifier = Modifier.testTag(TestIds.DETAILS_CANCEL_ERROR),
                         )
                     }
                 }
             },
             confirmButton = {
                 TextButton(
-                    onClick = { controller.onConfirmCancel() },
+                    onClick = viewModel::confirmCancel,
                     enabled = !state.isCancelling,
-                ) {
-                    Text(text = stringResource(R.string.details_cancel))
-                }
+                    modifier = Modifier.testTag(TestIds.DETAILS_CANCEL_CONFIRM),
+                ) { Text(stringResource(R.string.details_cancel)) }
             },
             dismissButton = {
                 TextButton(
-                    onClick = { controller.onDismissCancelDialog() },
+                    onClick = viewModel::dismissCancelDialog,
                     enabled = !state.isCancelling,
-                ) {
-                    Text(text = stringResource(R.string.action_back))
-                }
+                    modifier = Modifier.testTag(TestIds.DETAILS_CANCEL_DISMISS),
+                ) { Text(stringResource(R.string.action_back)) }
             },
         )
     }
 
     Scaffold(
-        topBar = {
-            DetailsTopBar(
-                onBack = onBack,
-                onRefresh = { controller.onRefresh() },
-            )
+        topBar = { DetailsTopBar(onBack = onBack, onRefresh = viewModel::onRefresh) },
+        bottomBar = {
+            if (state.details?.status == RequestStatus.PENDING) {
+                Button(
+                    onClick = viewModel::openCancelDialog,
+                    enabled = !state.isCancelling,
+                    modifier = Modifier.fillMaxWidth().padding(16.dp).testTag(TestIds.DETAILS_CANCEL),
+                ) { Text(stringResource(R.string.details_cancel)) }
+            }
         },
     ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-        ) {
+        Box(Modifier.fillMaxSize().padding(innerPadding)) {
             when {
-                state.isInitialLoading -> {
-                    CircularProgressIndicator(
-                        color = colorResource(R.color.primary),
-                        modifier = Modifier.align(Alignment.Center),
-                    )
-                }
+                state.isInitialLoading || (!state.loaded && state.initialError == null) ->
+                    CircularProgressIndicator(Modifier.align(Alignment.Center))
 
-                state.initialErrorMessage != null -> {
-                    DetailsInitialError(
-                        message = state.initialErrorMessage,
-                        onRetry = { controller.onRefresh() },
-                    )
-                }
+                state.initialError != null ->
+                    DetailsInitialError(state.initialError!!, viewModel::onRefresh)
 
-                state.details != null -> {
-                    DetailsContent(
-                        details = state.details,
-                        isRefreshing = state.isRefreshing,
-                        hasConnectionError = state.hasConnectionError,
-                        conflictMessage = state.conflictMessage,
-                        isCancelling = state.isCancelling,
-                        onCancelClick = { controller.onOpenCancelDialog() },
-                    )
-                }
+                state.details != null ->
+                    DetailsContent(state, state.details!!)
             }
         }
     }
 }
 
 @Composable
-private fun DetailsTopBar(
-    onBack: () -> Unit,
-    onRefresh: () -> Unit,
-) {
-    Surface(
-        tonalElevation = 2.dp,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
+private fun DetailsTopBar(onBack: () -> Unit, onRefresh: () -> Unit) {
+    Surface(tonalElevation = 2.dp, modifier = Modifier.fillMaxWidth()) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+            modifier = Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
@@ -384,163 +279,93 @@ private fun DetailsTopBar(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            TextButton(onClick = onRefresh) {
-                Text(text = stringResource(R.string.action_refresh))
+            TextButton(onClick = onRefresh, modifier = Modifier.testTag(TestIds.DETAILS_REFRESH)) {
+                Text(stringResource(R.string.action_refresh))
             }
-            TextButton(onClick = onBack) {
-                Text(text = stringResource(R.string.action_back))
+            TextButton(onClick = onBack, modifier = Modifier.testTag(TestIds.DETAILS_BACK)) {
+                Text(stringResource(R.string.action_back))
             }
         }
     }
 }
 
 @Composable
-private fun DetailsInitialError(
-    message: String,
-    onRetry: () -> Unit,
-) {
+private fun DetailsInitialError(message: String, onRetry: () -> Unit) {
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(24.dp),
+        modifier = Modifier.fillMaxSize().padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
         Text(
             text = message,
             color = colorResource(R.color.on_background),
+            modifier = Modifier.testTag(TestIds.DETAILS_ERROR),
         )
-        Spacer(modifier = Modifier.height(12.dp))
-        Button(onClick = onRetry) {
-            Text(text = stringResource(R.string.action_retry))
+        Button(onClick = onRetry, modifier = Modifier.padding(top = 12.dp).testTag(TestIds.DETAILS_RETRY)) {
+            Text(stringResource(R.string.action_retry))
         }
     }
 }
 
 @Composable
-private fun DetailsContent(
-    details: RequestDetails,
-    isRefreshing: Boolean,
-    hasConnectionError: Boolean,
-    conflictMessage: String?,
-    isCancelling: Boolean,
-    onCancelClick: () -> Unit,
-) {
+private fun DetailsContent(state: RequestDetailsUiState, details: RequestDetails) {
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (hasConnectionError) {
-            Surface(
-                color = colorResource(R.color.error),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
+        if (state.offline) {
+            Surface(color = colorResource(R.color.error), modifier = Modifier.fillMaxWidth()) {
                 Text(
                     text = stringResource(R.string.offline),
                     color = colorResource(R.color.on_error),
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).testTag(TestIds.DETAILS_OFFLINE),
                 )
             }
         }
-
-        if (isRefreshing) {
+        if (state.isRefreshing) {
             LinearProgressIndicator(
                 color = colorResource(R.color.primary),
                 trackColor = colorResource(R.color.surface_variant),
                 modifier = Modifier.fillMaxWidth(),
             )
         }
-
-        if (conflictMessage != null) {
+        if (state.conflictMessage != null) {
             Text(
-                text = conflictMessage,
+                text = state.conflictMessage!!,
                 color = colorResource(R.color.error),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().testTag(TestIds.DETAILS_CANCEL_ERROR),
             )
         }
 
-        DetailRow(
-            label = stringResource(R.string.details_label_id),
-            value = details.id.toString(),
-        )
-        DetailRow(
-            label = stringResource(R.string.details_label_name),
-            value = details.fullName,
-        )
-        DetailRow(
-            label = stringResource(R.string.details_label_phone),
-            value = details.phone,
-        )
+        DetailRow(stringResource(R.string.details_label_id), details.id.toString(), TestIds.DETAILS_ID)
+        DetailRow(stringResource(R.string.details_label_name), details.fullName, TestIds.DETAILS_NAME)
+        DetailRow(stringResource(R.string.details_label_phone), details.phone, TestIds.DETAILS_PHONE)
         if (!details.organization.isNullOrBlank()) {
-            DetailRow(
-                label = stringResource(R.string.details_label_organization),
-                value = details.organization,
-            )
+            DetailRow(stringResource(R.string.details_label_organization), details.organization, TestIds.DETAILS_ORGANIZATION)
         }
-        DetailRow(
-            label = stringResource(R.string.details_label_purpose),
-            value = details.purpose,
-        )
-        DetailRow(
-            label = stringResource(R.string.details_label_from),
-            value = formatDateTime(details.validFrom),
-        )
-        DetailRow(
-            label = stringResource(R.string.details_label_to),
-            value = formatDateTime(details.validTo),
-        )
-        DetailRow(
-            label = stringResource(R.string.details_label_status),
-            value = stringResource(details.status.label),
-        )
-        DetailRow(
-            label = stringResource(R.string.details_label_created),
-            value = formatDateTime(details.createdAt),
-        )
-        DetailRow(
-            label = stringResource(R.string.details_label_updated),
-            value = formatDateTime(details.updatedAt),
-        )
+        DetailRow(stringResource(R.string.details_label_purpose), details.purpose, TestIds.DETAILS_PURPOSE)
+        DetailRow(stringResource(R.string.details_label_from), formatDateTime(details.validFrom), TestIds.DETAILS_VALID_FROM)
+        DetailRow(stringResource(R.string.details_label_to), formatDateTime(details.validTo), TestIds.DETAILS_VALID_TO)
+
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(stringResource(R.string.details_label_status), color = colorResource(R.color.on_surface_variant))
+            StatusLabel(status = details.status, tag = TestIds.DETAILS_STATUS)
+        }
+
+        DetailRow(stringResource(R.string.details_label_created), formatDateTime(details.createdAt), TestIds.DETAILS_CREATED_AT)
+        DetailRow(stringResource(R.string.details_label_updated), formatDateTime(details.updatedAt), TestIds.DETAILS_UPDATED_AT)
 
         if (details.status == RequestStatus.REJECTED && !details.comment.isNullOrBlank()) {
-            DetailRow(
-                label = stringResource(R.string.details_label_comment),
-                value = details.comment,
-            )
+            DetailRow(stringResource(R.string.details_label_comment), details.comment, TestIds.DETAILS_COMMENT)
         }
-
-        if (details.status == RequestStatus.PENDING) {
-            Spacer(modifier = Modifier.height(8.dp))
-            Button(
-                onClick = onCancelClick,
-                enabled = !isCancelling,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(text = stringResource(R.string.details_cancel))
-            }
-        }
+        Spacer(Modifier.height(8.dp))
     }
 }
 
 @Composable
-private fun DetailRow(
-    label: String,
-    value: String,
-) {
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-        Text(
-            text = label,
-            color = colorResource(R.color.on_surface_variant),
-        )
-        Text(
-            text = value,
-            color = colorResource(R.color.on_background),
-        )
+private fun DetailRow(label: String, value: String, tag: String) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(label, color = colorResource(R.color.on_surface_variant))
+        Text(value, color = colorResource(R.color.on_background), modifier = Modifier.testTag(tag))
     }
 }
